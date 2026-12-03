@@ -1,0 +1,256 @@
+#!/usr/bin/env python3
+"""Spindle: drag-and-drop music player with a saved library. Opens in its own native window."""
+import argparse, json, mimetypes, os, shutil, subprocess, threading, time, webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, unquote
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+VERSION = "1.2.0"
+LIB = os.path.expanduser(os.environ.get("SPINDLE_LIBRARY", "~/Music/Spindle"))
+EXT = (".mp3", ".ogg", ".oga", ".wav", ".flac", ".m4a", ".opus", ".aac")
+STATE = os.path.join(LIB, ".spindle.json")
+PORT = 0
+deadline = time.time() + 60
+
+def downloads_dir():
+    try:
+        d = subprocess.run(["xdg-user-dir", "DOWNLOAD"], capture_output=True, text=True, timeout=3).stdout.strip()
+        if d and os.path.isdir(d):
+            return d
+    except Exception:
+        pass
+    d = os.path.expanduser("~/Downloads")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+def song_path(name):
+    n = os.path.basename(name or "")
+    if not n or n.startswith(".") or not n.lower().endswith(EXT):
+        return None
+    return os.path.join(LIB, n)
+
+def unique(folder, name):
+    base, ext = os.path.splitext(name)
+    p, i = os.path.join(folder, name), 1
+    while os.path.exists(p):
+        p = os.path.join(folder, f"{base} ({i}){ext}")
+        i += 1
+    return p
+
+def load_favs():
+    try:
+        with open(STATE) as f:
+            return json.load(f).get("favs", [])
+    except Exception:
+        return []
+
+def save_favs(favs):
+    with open(STATE, "w") as f:
+        json.dump({"favs": sorted(set(favs))}, f)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+
+    def _send(self, code, body=b"", ctype="text/plain", extra=None):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj, code=200):
+        self._send(code, json.dumps(obj).encode(), "application/json")
+
+    def _guard(self, write=False):
+        # Only this app may talk to the server: blocks other websites from touching your music.
+        if self.headers.get("Host", "") != f"127.0.0.1:{PORT}" or (write and self.headers.get("X-Spindle") != "1"):
+            self._send(403, b"forbidden")
+            return False
+        return True
+
+    def do_GET(self):
+        global deadline
+        if not self._guard():
+            return
+        u = urlparse(self.path)
+        if u.path in ("/", "/index.html"):
+            with open(os.path.join(ROOT, "index.html"), "rb") as f:
+                self._send(200, f.read(), "text/html; charset=utf-8")
+        elif u.path == "/ping":
+            deadline = time.time() + 120
+            self._send(204)
+        elif u.path == "/api/library":
+            files = []
+            for n in os.listdir(LIB):
+                p = song_path(n)
+                if p and os.path.isfile(p):
+                    st = os.stat(p)
+                    files.append({"name": n, "size": st.st_size, "mtime": st.st_mtime})
+            files.sort(key=lambda f: f["mtime"])
+            self._json({"files": files, "favs": load_favs()})
+        elif u.path.startswith("/media/"):
+            self.media(song_path(unquote(u.path[7:])))
+        else:
+            self._send(404, b"not found")
+
+    def media(self, p):
+        if not p or not os.path.isfile(p):
+            return self._send(404, b"not found")
+        size = os.path.getsize(p)
+        start, end, code = 0, size - 1, 200
+        r = self.headers.get("Range", "")
+        if r.startswith("bytes="):
+            a, _, b = r[6:].partition("-")
+            try:
+                if a:
+                    start, end = int(a), (int(b) if b else size - 1)
+                else:
+                    start = max(0, size - int(b))
+                code = 206
+            except ValueError:
+                pass
+        end = min(end, size - 1)
+        if start > end:
+            return self._send(416, b"", extra={"Content-Range": f"bytes */{size}"})
+        self.send_response(code)
+        self.send_header("Content-Type", mimetypes.guess_type(p)[0] or "audio/mpeg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(end - start + 1))
+        if code == 206:
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+        self.end_headers()
+        try:
+            with open(p, "rb") as f:
+                f.seek(start)
+                left = end - start + 1
+                while left > 0:
+                    chunk = f.read(min(65536, left))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_POST(self):
+        global deadline
+        if not self._guard(write=True):
+            return
+        u = urlparse(self.path)
+        name = parse_qs(u.query).get("name", [""])[0]
+        if u.path == "/bye":
+            deadline = time.time() + 4
+            self._send(204)
+        elif u.path == "/api/upload":
+            if not song_path(name):
+                return self._send(400, b"unsupported file type")
+            dest = unique(LIB, os.path.basename(name))
+            left = int(self.headers.get("Content-Length", 0))
+            with open(dest + ".part", "wb") as f:
+                while left > 0:
+                    chunk = self.rfile.read(min(1 << 20, left))
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    left -= len(chunk)
+            os.replace(dest + ".part", dest)
+            self._json({"name": os.path.basename(dest)})
+        elif u.path == "/api/download":
+            p = song_path(name)
+            if not p or not os.path.isfile(p):
+                return self._send(404, b"not found")
+            d = downloads_dir()
+            shutil.copy2(p, unique(d, os.path.basename(p)))
+            self._json({"dir": d.replace(os.path.expanduser("~"), "~", 1)})
+        elif u.path == "/api/fav":
+            favs = set(load_favs())
+            favs.symmetric_difference_update({os.path.basename(name)})
+            save_favs(favs)
+            self._json({"favs": sorted(favs)})
+        else:
+            self._send(404, b"not found")
+
+    def do_DELETE(self):
+        if not self._guard(write=True):
+            return
+        u = urlparse(self.path)
+        p = song_path(parse_qs(u.query).get("name", [""])[0])
+        if u.path == "/api/track" and p and os.path.isfile(p):
+            os.remove(p)
+            save_favs([f for f in load_favs() if f != os.path.basename(p)])
+            self._send(204)
+        else:
+            self._send(404, b"not found")
+
+def native_window(url):
+    """Real app window (GTK + WebKit). Returns False if the libraries aren't installed."""
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        for v in ("4.1", "4.0"):
+            try:
+                gi.require_version("WebKit2", v)
+                break
+            except ValueError:
+                continue
+        else:
+            return False
+        from gi.repository import Gtk, WebKit2
+    except Exception:
+        return False
+    win = Gtk.Window(title="Spindle")
+    win.set_default_size(1100, 720)
+    try:
+        win.set_icon_from_file(os.path.join(ROOT, "icon.svg"))
+    except Exception:
+        pass
+    view = WebKit2.WebView()
+    view.get_settings().set_property("media-playback-requires-user-gesture", False)
+    view.load_uri(url)
+    win.add(view)
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+    return True
+
+def chromium_app(url):
+    for b in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "brave-browser", "microsoft-edge", "vivaldi"):
+        path = shutil.which(b)
+        if path:
+            subprocess.Popen([path, f"--app={url}", "--window-size=1100,720"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+    return False
+
+def main():
+    global PORT
+    ap = argparse.ArgumentParser(prog="spindle", description="Drag-and-drop music player.")
+    ap.add_argument("--port", type=int, default=0, help="port to use (default: any free port)")
+    ap.add_argument("--no-open", action="store_true", help="don't open any window")
+    ap.add_argument("--tab", action="store_true", help="open in a normal browser tab instead")
+    ap.add_argument("--keep-alive", action="store_true", help="keep running after the window is closed")
+    ap.add_argument("--version", action="version", version=f"spindle {VERSION}")
+    a = ap.parse_args()
+
+    os.makedirs(LIB, exist_ok=True)
+    srv = ThreadingHTTPServer(("127.0.0.1", a.port), Handler)
+    PORT = srv.server_address[1]
+    url = f"http://127.0.0.1:{PORT}/"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    print(f"Spindle is running at {url}\nYour songs are saved in {LIB}")
+    try:
+        if not a.no_open and not a.tab and native_window(url):
+            return
+        if not a.no_open and (a.tab or not chromium_app(url)):
+            webbrowser.open(url)
+        print("Press Ctrl+C to quit.")
+        while a.keep_alive or time.time() < deadline:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print()
+    srv.shutdown()
+
+if __name__ == "__main__":
+    main()
